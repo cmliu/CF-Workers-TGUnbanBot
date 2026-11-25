@@ -299,22 +299,57 @@ function mapTgStatusToGroupStatus(status, canSendMessages) {
 //   - "封禁"严格表述为"已被移出该群"(Telegram banChatMember 即踢出+禁止再加入),不用"账号被封";
 //   - "未在该群"覆盖三种成因:主动退群(left)、从未加入(400)、被踢且未重新加入(400);
 //     不臆断成因,统一按"当前不在该群成员列表中"表述,避免误标为封禁。
-// 返回 { icon, label, desc }:desc 为纯中文描述(不含树形前缀),由调用方统一挂 " └ " 树形行。
-function describeCurrentChatStatus(chatStatus) {
+// 返回 { icon, label, desc, detailLines }:desc 为纯中文描述(不含树形前缀),由调用方统一挂 " └ " 树形行;
+// detailLines(2026-11-25 新增)为附带明细行的 HTML 片段数组(同样不含树形前缀),由调用方插在 desc 之后。
+// ⚠️ 不变量:所有分支都必须返回 detailLines(非禁言态恒为空数组),调用方据此展开,避免 undefined 展开报错。
+function describeCurrentChatStatus(chatStatus, muteInfo) {
 	switch (chatStatus) {
 		case GROUP_MEMBER_STATUS.ADMIN:
-			return { icon: '👑', label: '管理员', desc: '本群管理成员，不受联网黑名单限制' };
-		case GROUP_MEMBER_STATUS.MUTED:
-			return { icon: '🔇', label: '禁言', desc: '已被限制发言权限（可查看消息，无法发言）' };
+			return { icon: '👑', label: '管理员', desc: '本群管理成员，不受联网黑名单限制', detailLines: [] };
+		case GROUP_MEMBER_STATUS.MUTED: {
+			// 2026-11-25 修订(用户定版):禁言态细分「永久 / 临时」直接承载在状态行 label 上,
+			// 不再单独输出"禁言类型"行;只有临时禁言才追加"解禁时间"明细行。
+			// 语义依据:Bot API ChatMemberRestricted.until_date 为「限制解除时间」,
+			//   **0 或缺失 = 永久限制**(Telegram 官方语义,不是"未知");且该字段只在 restricted 态出现,
+			//   故只在 MUTED 分支读取,避免其它态(administrator/kicked 等)的脏字段误判为临时禁言。
+			// 四分支(label 决定 + detailLines):
+			//   1) 未传 muteInfo(即拼装层取「💾本地记录」label 的那次单参调用)→ label 恒为「禁言」、
+			//      无任何细分行。原因:DB 本地记录行复用本函数取 label,本地记录没有 until_date 概念,
+			//      若此时给"永久/临时"会被误读为实时判断(红线:该行文案逐字不变);
+			//   2) untilDate 非正数 / 非有限(0、缺失、非法值)→ label「永久禁言」,按需求不展示解禁时间,
+			//      detailLines 为空(desc 即首条明细);
+			//   3) untilDate > now → label「临时禁言」+ detailLines 一行「⏰解禁时间: …（还剩X）」;
+			//   4) untilDate <= now(已到期但接口仍报受限)→ label 同「临时禁言」,该行给
+			//      "已过解禁时间，仍受限制",不谎报"还剩"。
+			// 为什么 detailLines 只在禁言态产出:其余状态没有"受限到期"概念,多出行会污染既有输出。
+			let label = '禁言';
+			const detailLines = [];
+			if (muteInfo && typeof muteInfo === 'object') {
+				const untilDate = Number.isFinite(muteInfo.untilDate) ? Math.floor(muteInfo.untilDate) : 0;
+				const nowSec = Number.isFinite(muteInfo.nowSec) ? muteInfo.nowSec : Math.floor(Date.now() / 1000);
+				if (untilDate <= 0) {
+					label = '永久禁言';
+				} else {
+					label = '临时禁言';
+					const untilText = formatTimestamp(untilDate).slice(0, 16);
+					if (untilDate <= nowSec) {
+						detailLines.push(`⏰<b>解禁时间</b>: ${untilText}（已过解禁时间，仍受限制）`);
+					} else {
+						detailLines.push(`⏰<b>解禁时间</b>: ${untilText}（还剩${formatRemainingTime(untilDate, nowSec)}）`);
+					}
+				}
+			}
+			return { icon: '🔇', label, desc: '已被限制发言权限（可查看消息，无法发言）', detailLines };
+		}
 		case GROUP_MEMBER_STATUS.BANNED:
-			return { icon: '🚫', label: '封禁', desc: '已被移出本群并禁止重新加入' };
+			return { icon: '🚫', label: '封禁', desc: '已被移出本群并禁止重新加入', detailLines: [] };
 		case GROUP_MEMBER_STATUS.WHITELISTED:
-			return { icon: '✅', label: '白名单', desc: '本群黑名单豁免成员' };
+			return { icon: '✅', label: '白名单', desc: '本群黑名单豁免成员', detailLines: [] };
 		case GROUP_MEMBER_STATUS.NOT_IN_CHAT:
-			return { icon: '➖', label: '未在该群', desc: '当前不在本群成员列表中' };
+			return { icon: '➖', label: '未在该群', desc: '当前不在本群成员列表中', detailLines: [] };
 		case GROUP_MEMBER_STATUS.HEALTHY:
 		default:
-			return { icon: '✅', label: '正常', desc: '账号在本群无异常限制，可正常发言' };
+			return { icon: '✅', label: '正常', desc: '账号在本群无异常限制，可正常发言', detailLines: [] };
 	}
 }
 
@@ -536,6 +571,32 @@ function formatRelativeTime(joinedAtSec, nowSec = Math.floor(Date.now() / 1000))
 	if (months > 0) parts.push(`${months}月`);
 	if (days > 0) parts.push(`${days}天`);
 	return `${parts.join('')}前`;
+}
+
+// 时间戳(epoch 秒)→ "剩余时长"文案(不含括号、无空格),2026-11-25 新增:
+// 与 formatTimestamp 配套,产出 /check 禁言"解禁时间"行中 "（还剩2小时）" 的 "还剩" 之后那段。
+// 规则(用户定稿,与 formatRelativeTime 排版风格一致,仅方向相反:一个往前数、一个往后数):
+//   - 非有限数 / diff<=0 → 空串(是否"已过期"由调用方判断,本函数不产出"已过期"文案,
+//     避免调用方误把"已过期"塞进"还剩…"括号里);
+//   - diff < 60 秒   → "不足1分钟";
+//   - diff < 3600 秒 → "N分钟"(N 向下取整);
+//   - diff < 86400 秒→ "N小时" / "N小时M分钟"(分钟为 0 时省略,不留 "0分钟" 尾巴);
+//   - 其余           → "N天" / "N天M小时"(小时为 0 时省略)。
+// 纯函数:只依赖入参(nowSec 缺省取当前秒),不读外部状态、不抛错。
+function formatRemainingTime(untilSec, nowSec = Math.floor(Date.now() / 1000)) {
+	if (!Number.isFinite(untilSec) || !Number.isFinite(nowSec)) return '';
+	const diffSec = Math.floor(untilSec - nowSec);
+	if (diffSec <= 0) return '';
+	if (diffSec < 60) return '不足1分钟';
+	if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟`;
+	if (diffSec < 86400) {
+		const hours = Math.floor(diffSec / 3600);
+		const minutes = Math.floor((diffSec % 3600) / 60);
+		return minutes > 0 ? `${hours}小时${minutes}分钟` : `${hours}小时`;
+	}
+	const days = Math.floor(diffSec / 86400);
+	const hours = Math.floor((diffSec % 86400) / 3600);
+	return hours > 0 ? `${days}天${hours}小时` : `${days}天`;
 }
 
 // 幂等建表 + 旧库列级升级(SQLite ALTER TABLE ADD COLUMN 补齐缺失列):
@@ -2182,25 +2243,38 @@ async function getManagedGroupUser(userId) {
 }
 
 // 查询某用户在"指定单个群"的实时群内状态(/check 群内顺带展示用,2026-09-23 新增):
-// 返回 GROUP_MEMBER_STATUS 之一(含 NOT_IN_CHAT);任何异常都不抛错,按"未在该群"降级。
+// 返回 { status, mutedUntil }(2026-11-25 起返回对象,此前直接返回状态字符串):
+//   - status:GROUP_MEMBER_STATUS 之一(含 NOT_IN_CHAT),语义与改造前完全一致;
+//   - mutedUntil:秒级"解禁时间戳",仅当 status===MUTED 且接口给出有效 until_date 时 > 0,其余一律 0。
+// 任何异常都不抛错,按"未在该群"降级。
 // 判定链:
 //   1) getChatMember 抛错(含 HTTP 400:用户不在群/群不存在)→ 未在该群;
 //   2) result.ok === false → 未在该群;
 //   3) 取 result.status('left'/'kicked'/'member'/'restricted'/'administrator'/'creator')与 can_send_messages
 //      走 mapTgStatusToGroupStatus;其中 'left' 明确表示已离开 → 未在该群(优先于"健康"兜底)。
+// mutedUntil 取值依据(2026-11-25):Bot API ChatMemberRestricted.until_date 为「限制解除时间」,
+//   **0 或缺失 = 永久限制**(不是"未知");且该字段只在 restricted 态出现,故只在 MUTED 时读取,
+//   避免其它态(member/administrator/kicked)的脏字段被误判为"临时禁言"。
 // 说明:DB 本地记录(dbGetUserGroupStatus)仅作辅助,不参与本函数判定——DB 可能滞后于 Telegram 实时状态,
 // "当前群组状态"以实时接口为准,DB 记录转而作为提示明细("本地记录: xxx")由上层拼装。
 async function resolveUserGroupStatusInChat(chatId, userId) {
 	try {
 		const statusResult = await checkUserStatusInChat(chatId, userId);
-		if (!statusResult?.result) return GROUP_MEMBER_STATUS.NOT_IN_CHAT;
+		if (!statusResult?.result) return { status: GROUP_MEMBER_STATUS.NOT_IN_CHAT, mutedUntil: 0 };
 		const member = statusResult.result;
-		if (member.status === 'left') return GROUP_MEMBER_STATUS.NOT_IN_CHAT;
-		return mapTgStatusToGroupStatus(member.status, member.can_send_messages);
+		if (member.status === 'left') return { status: GROUP_MEMBER_STATUS.NOT_IN_CHAT, mutedUntil: 0 };
+		const status = mapTgStatusToGroupStatus(member.status, member.can_send_messages);
+		// until_date 仅在禁言态有意义:Number.isFinite 过滤掉 undefined/null/字符串/NaN/Infinity 脏值
+		const mutedUntil = status === GROUP_MEMBER_STATUS.MUTED
+			&& Number.isFinite(member.until_date)
+			&& member.until_date > 0
+			? Math.floor(member.until_date)
+			: 0;
+		return { status, mutedUntil };
 	} catch (error) {
 		// getChatMember 失败(用户不在群 400 / 网络异常)统一按"未在该群"降级,不阻断 /check 主流程
 		console.log(`查询用户群内状态失败(chat ${chatId}, user ${userId}):`, error.message);
-		return GROUP_MEMBER_STATUS.NOT_IN_CHAT;
+		return { status: GROUP_MEMBER_STATUS.NOT_IN_CHAT, mutedUntil: 0 };
 	}
 }
 
@@ -3843,7 +3917,13 @@ async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 	let mtpPending = null;
 	if (options.chatInfo) {
 		const currentChatId = options.chatInfo.id;
-		const liveStatus = await resolveUserGroupStatusInChat(currentChatId, tgidToCheck);
+		// 2026-11-25:探测层改为返回 { status, mutedUntil },此处对"字符串 / 对象"两种返回形态都兼容
+		// (QA 沙箱桩历史上直接返回状态字符串,旧返回形态不得被打破;非对象一律按字符串处理,
+		//  mutedUntil 缺失/非有限时按 0 = 永久禁言兜底,与"接口未给出解禁时间"语义一致)。
+		// liveStatus 变量名保持不变,下方 dbGetUserGroupStatus 比对逻辑继续使用,零改动。
+		const liveProbe = await resolveUserGroupStatusInChat(currentChatId, tgidToCheck);
+		const liveStatus = (liveProbe && typeof liveProbe === 'object') ? liveProbe.status : liveProbe;
+		const liveMutedUntil = (liveProbe && typeof liveProbe === 'object' && Number.isFinite(liveProbe.mutedUntil)) ? liveProbe.mutedUntil : 0;
 		// DB 本地记录:仅在与实时状态不同且确实存在记录时,作为提示明细附在状态行下
 		let statusNote = '';
 		if (options.env) {
@@ -3872,12 +3952,17 @@ async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 				console.error('[MTProto] /check 占位判定异常(已忽略):', error?.message);
 			}
 		}
-		const described = describeCurrentChatStatus(liveStatus);
+		const described = describeCurrentChatStatus(liveStatus, { untilDate: liveMutedUntil });
 		responseMessage += `🧭 <b>当前群组状态:</b> ${described.icon} <b>${described.label}</b>\n`;
 		// 树形层级排版(与下方"联网黑名单"区块完全同手法):明细行先收集进数组再统一挂靠在状态行下,
-		// 非末行前缀 " ├ "、末行前缀 " └ ";顺序 = 状态说明 desc → 入群时间(仅 joinedAtSec>0)→ 本地记录 statusNote。
+		// 非末行前缀 " ├ "、末行前缀 " └ ";顺序 = 状态说明 desc → 入禁言细分(类型/解禁时间,仅禁言态)
+		// → 入群时间(仅 joinedAtSec>0)→ 本群发言 → 本地记录 statusNote。
 		// 仅 desc 单行时仍输出 " └ "(与改造前一致),向后兼容既有输出。
 		const statusDetailLines = [escapeHtml(described.desc)];
+		// 2026-11-25 新增:禁言态细分行(🔒/⏱ 永久禁言、⏰ 解禁时间),位置固定在 desc 之后、入群时间之前。
+		// 行内容全部由代码生成(常量中文 + 数字),无用户可控文本,按项目既有惯例不做 escapeHtml
+		//(否则 <b> 会被转义成 &lt;b&gt;,加粗失效)。非禁言态 detailLines 为空数组 → 本行不产生任何输出。
+		if (Array.isArray(described.detailLines)) statusDetailLines.push(...described.detailLines);
 		if (joinedAtSec > 0) {
 			// 该行内容全部由代码生成(数字 + 固定中文),无用户可控文本,故无需 escapeHtml;
 			// 格式:📅<b>入群时间</b>: YYYY-MM-DD HH:MM（相对时长）—— 加粗在 label、冒号半角+空格、时长无空格、括号全角。
