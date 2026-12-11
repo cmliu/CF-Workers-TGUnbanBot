@@ -2161,6 +2161,66 @@ function buildJoinBanNoticeKeyboard(chatId, userId) {
 	};
 }
 
+// 处罚通知正文里的"被处理人"行:群内通知必须自带姓名 + TGID。
+// 原因:被处理人常会自行删除违规消息,通知 reply 的原文随之变成"已删除消息",
+//       管理员此后就完全无法确认被封的是谁,故通知正文必须自证身份。
+// masked=false → 原名(formatUserLabel);masked=true → 脱敏名(formatBannedUserLabel,首尾保留、TGID 完整)。
+// 注意:上面两个 helper 内部已对名字与 TGID 做过 escapeHtml,此处**严禁再整体 escapeHtml**(会破坏 <a>/<code>)。
+// user 缺失或无 id 时退化为仅展示 TGID,绝不抛错。
+function buildJoinBanTargetLine(user, userId, masked) {
+	const label = masked ? formatBannedUserLabel(user) : formatUserLabel(user);
+	const safeLabel = label || `(<code>${escapeHtml(String(userId == null ? '' : userId))}</code>)`;
+	return `👤 <b>被处理人</b>: ${safeLabel}`;
+}
+
+// 拼装"处罚通知"完整正文(发送时用,未脱敏):JOIN_BAN_KEYWORD_NOTICE 常量逐字保留,
+// 被处理人行以独立拼接追加,避免改动常量影响其它引用点。
+function buildJoinBanNoticeBody(user, userId) {
+	return `${JOIN_BAN_KEYWORD_NOTICE}\n\n${buildJoinBanTargetLine(user, userId, false)}`;
+}
+
+// 回调兜底:通过 TGID 反查被处理人姓名(取名字逻辑参考 getBanOperatorLabel)。
+// 返回可直接喂给 formatUserLabel 的 user 形状对象(含 id);失败/查不到姓名 → null(调用方降级为纯 TGID)。
+// 必须独立调 getChat:不复用 getChatInfoCached(其 fallback 是群组语义)、也不复用 getChatInfoFromId(丢 last_name 且无 id)。
+async function fetchJoinBanTargetUser(userId) {
+	const tgid = String(userId == null ? '' : userId).trim();
+	if (!/^\d+$/.test(tgid)) return null;
+	try {
+		const url = `https://api.telegram.org/bot${BOT_TOKEN}/getChat`;
+		const response = await fetch(url, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ chat_id: tgid })
+		});
+		const result = await response.json();
+		if (!response.ok || !result?.result) return null;
+		const chat = result.result;
+		const firstName = typeof chat.first_name === 'string' ? chat.first_name : '';
+		const lastName = typeof chat.last_name === 'string' ? chat.last_name : '';
+		const username = typeof chat.username === 'string' ? chat.username : '';
+		// 三种名字来源全空 → 视为查不到,交给调用方降级为纯 TGID
+		if (!firstName && !lastName && !username) return null;
+		return { id: chat.id ?? Number(tgid), first_name: firstName, last_name: lastName, username };
+	} catch (error) {
+		// 反查失败仅降级展示(退化为纯 TGID),绝不影响按钮本身的处置结果
+		console.log(`[入群关键词回调] 反查被处理人姓名失败(tgid=${tgid}):`, error.message);
+		return null;
+	}
+}
+
+// 回调里还原"被处理人"对象,优先级:
+//   1) message.reply_to_message.from —— 通知以 reply 形式挂在违规消息上,即使原文已被删除,
+//      Telegram 仍保留该结构(零网络开销,且名字是处罚当时的快照,最准);
+//   2) getChat 反查 —— reply 结构缺失时的一次性兜底(每个回调仅执行一次,不重复请求);
+//   3) 均失败 → null,由 buildJoinBanTargetLine 退化为 (<code>TGID</code>)。
+async function resolveJoinBanCallbackTarget(message, userId) {
+	const replyFrom = message?.reply_to_message?.from;
+	if (replyFrom && replyFrom.id !== undefined && replyFrom.id !== null) {
+		return replyFrom;
+	}
+	return await fetchJoinBanTargetUser(userId);
+}
+
 // 编译入群关键词正则(纯逻辑,无 IO,可单测):
 // - 入参先 String()+trim;空 → 用默认规则;
 // - 编译失败 → console.error 后回退默认规则重试;
@@ -4438,7 +4498,7 @@ async function handleJoinBanKeyword(message, env, activityInfo) {
 	// ---- 处罚:2) 写本群状态"禁言" + 3) 回复被处罚的那条消息 ----
 	try {
 		await dbSetUserGroupStatus(env, userId, chatId, GROUP_MEMBER_STATUS.MUTED);
-		await sendTelegramMessage(chatId, JOIN_BAN_KEYWORD_NOTICE, buildJoinBanNoticeKeyboard(chatId, userId), message.message_id);
+		await sendTelegramMessage(chatId, buildJoinBanNoticeBody(from, userId), buildJoinBanNoticeKeyboard(chatId, userId), message.message_id);
 		console.log(`[入群关键词] 命中并已禁言: tgid=${userId}, chatId=${chatId}, speakCount=${speakCount}, joinedAt=${joinedAt}, 状态=MUTED`);
 	} catch (error) {
 		console.error(`[入群关键词] 禁言后处理失败(禁言已生效): tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
@@ -4499,6 +4559,9 @@ async function handleJoinKeywordCallbackQuery(callbackQuery, env) {
 		|| `<a href="tg://user?id=${escapeHtml(operatorId)}">${escapeHtml(operatorId)}</a>`;
 	// 通知消息以 reply 形式挂在违规消息上 → 从 reply_to_message 还原要删除的违规消息 ID
 	const violationMessageId = message?.reply_to_message?.message_id;
+	// 被处理人对象(供编辑后的正文自证"处理的是谁"):优先 reply 快照,缺失时才 getChat 反查。
+	// 每个回调仅解析一次,ok/ban 两个分支共用,分支内部不再重复请求。
+	const targetUser = await resolveJoinBanCallbackTarget(message, userId);
 
 	if (action === 'ok') {
 		// 误封解封:解除本群封禁(幂等)+ 恢复全部发言权限 + 状态写回"健康"(不改联网黑名单)
@@ -4510,6 +4573,7 @@ async function handleJoinKeywordCallbackQuery(callbackQuery, env) {
 			await editMessageText(chatId, messageId,
 				`${JOIN_BAN_KEYWORD_NOTICE}
 
+${buildJoinBanTargetLine(targetUser, userId, false)}
 ✅ <b>已执行 误封解封</b>
 👮 操作人: ${operatorMention}
 📌 本群状态: 已恢复发言`, removeButtons);
@@ -4538,6 +4602,7 @@ async function handleJoinKeywordCallbackQuery(callbackQuery, env) {
 		await editMessageText(chatId, messageId,
 			`${JOIN_BAN_KEYWORD_NOTICE}
 
+${buildJoinBanTargetLine(targetUser, userId, true)}
 🔨 <b>已执行 永久封禁</b>
 👮 操作人: ${operatorMention}
 📌 联网黑名单: ${blacklistLine}
