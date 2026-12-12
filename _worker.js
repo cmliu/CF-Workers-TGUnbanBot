@@ -4570,13 +4570,19 @@ async function handleJoinKeywordCallbackQuery(callbackQuery, env) {
 			await unbanUserInChat(chatId, userId);
 			await restrictUserInChat(chatId, userId);
 			await dbSetUserGroupStatus(env, userId, chatId, GROUP_MEMBER_STATUS.HEALTHY);
-			await editMessageText(chatId, messageId,
+			const editResult = await editMessageText(chatId, messageId,
 				`${JOIN_BAN_KEYWORD_NOTICE}
 
 ${buildJoinBanTargetLine(targetUser, userId, false)}
 ✅ <b>已执行 误封解封</b>
 👮 操作人: ${operatorMention}
 📌 本群状态: 已恢复发言`, removeButtons);
+			// 仅当通知确实已就地编辑出处理结果(editResult.ok 为真)才安排删除;
+			// 编辑失败(null / ok:false)则保留通知,便于管理员查看处理前状态。
+			if (editResult?.ok) {
+				// 登记定时删除(与 /ban、/spam 通知同一套清扫链路,3~6 分钟内清除)
+				await scheduleExistingMessageAutoDelete(env, chatId, messageId);
+			}
 			console.log(`[入群关键词回调] 误封解封成功: tgid=${userId}, chatId=${chatId}, operator=${operatorId}`);
 			try { await answerCallbackQuery(callbackQuery.id, '已解除禁言'); } catch (_) { }
 		} catch (error) {
@@ -4599,7 +4605,7 @@ ${buildJoinBanTargetLine(targetUser, userId, false)}
 		const blacklistLine = (result.success || result.alreadyExists)
 			? '已加入'
 			: `写入失败(${escapeHtml(String(result.message || '未知原因'))})`;
-		await editMessageText(chatId, messageId,
+		const editResult = await editMessageText(chatId, messageId,
 			`${JOIN_BAN_KEYWORD_NOTICE}
 
 ${buildJoinBanTargetLine(targetUser, userId, true)}
@@ -4607,6 +4613,12 @@ ${buildJoinBanTargetLine(targetUser, userId, true)}
 👮 操作人: ${operatorMention}
 📌 联网黑名单: ${blacklistLine}
 🗑 违规消息: ${violationDeleted ? '已删除' : '未删除(可能已被删除或缺少消息ID)'}`, removeButtons);
+		// 仅当通知确实已就地编辑出处理结果(editResult.ok 为真)才安排删除;
+		// 编辑失败(null / ok:false)则保留通知,便于管理员查看处理前状态。
+		if (editResult?.ok) {
+			// 登记定时删除(与 /ban、/spam 通知同一套清扫链路,3~6 分钟内清除)
+			await scheduleExistingMessageAutoDelete(env, chatId, messageId);
+		}
 		console.log(`[入群关键词回调] 永久封禁成功: tgid=${userId}, chatId=${chatId}, operator=${operatorId}, 黑名单=${result.success ? 'new' : (result.alreadyExists ? 'exists' : 'failed')}`);
 		try { await answerCallbackQuery(callbackQuery.id, '已永久封禁并加入联网黑名单'); } catch (_) { }
 	} catch (error) {
@@ -5515,6 +5527,29 @@ async function scheduleNoticeAutoDelete(env, chatId, sentResult) {
 		}
 	} catch (error) {
 		console.error('[自动删除] 登记通知删除失败:', error.message);
+	}
+}
+
+// 登记一条"已存在"的群内通知消息的自动删除(就地编辑成功后调用)。
+// - 与 scheduleNoticeAutoDelete 语义并列、互不替代:后者面向"刚发出的新通知"(message_id 取自
+//   sendMessage 返回),本函数面向"已被原地编辑的旧通知"(如入群关键词处罚通知被管理员处置后);
+// - 为什么用 message_id 而不是 sentResult:editMessageText 是就地修改已有消息,不产生新的 message_id,
+//   编辑前后 message_id 不变;且其返回值不保证是含 message_id 的 Bot API 信封,故直接沿用调用方已有的 id;
+// - 仅群聊(chatId < 0)登记,私聊通知不登记;
+// - messageId 缺失 / 非正数 → 跳过;
+// - 永不抛错、绝不阻断回调主流程:任何异常仅记日志(dbAddPendingMessageDeletion 内部自带 hasDb 判断与 try/catch,
+//   无 D1 绑定时静默返回 false);连点导致的重复登记由清扫链路自然收敛(首删成功、后续行 deleteMessage 失败至上限丢弃)。
+async function scheduleExistingMessageAutoDelete(env, chatId, messageId) {
+	if (!(Number(chatId) < 0)) return;
+	const messageIdNum = Number(messageId);
+	if (!Number.isFinite(messageIdNum) || messageIdNum <= 0) return;
+	try {
+		const ok = await dbAddPendingMessageDeletion(env, chatId, messageIdNum, NOTICE_AUTO_DELETE_DELAY_MS);
+		if (ok) {
+			console.log(`[自动删除] 已登记已存在通知删除: chat=${chatId} msg=${messageIdNum}`);
+		}
+	} catch (error) {
+		console.error('[自动删除] 登记已存在通知删除失败:', error.message);
 	}
 }
 
