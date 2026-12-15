@@ -2173,10 +2173,67 @@ function buildJoinBanTargetLine(user, userId, masked) {
 	return `👤 <b>被处理人</b>: ${safeLabel}`;
 }
 
+// 拼装"处罚通知"的两行明细(2026-12 新增):进群时长 + 本条触发消息是入群后第几条。
+// 动机:管理员只看「疑似广告账号，已自动禁言」无法判断是不是误封(新人 1 小时内说「在吗」多为误伤),
+//       补上"进群多久 + 第几条消息"即可在群里直接判断,不必先去 /check 翻档案。
+// 纯函数、绝不抛错;任一项无效(joinedAt<=0 / speakCount<1)→ 省略对应行,可能返回空数组(调用方按"无明细"处理)。
+// 行内容全部由代码生成(数字 + 固定中文),无用户可控文本,按项目既有惯例不做 escapeHtml(否则 <b> 会被转义)。
+// 口径与 /check 完全一致:入群时间行 = 📅 <b>入群时间</b>: YYYY-MM-DD HH:MM（相对时长）;
+//   触发消息行 = 💬 <b>触发消息</b>: 入群后第 N 条消息(emoji 直贴、label 加粗、半角冒号+空格、相对时长置于全角括号内无空格)。
+// nowSec 语义 = 相对时长的**参考时刻**(非"当前时刻"):发送态=命中当时(handleJoinBanKeyword 的 nowSec 局部量);
+//   回调编辑态=通知消息自身发送时刻(callbackQuery.message.date),保证同一消息编辑前后括号内相对时长逐字一致;
+//   缺失/非法(<=0、NaN、非数字)→ 回退 Date.now()(绝不产出 NaN 文案)。
+function buildJoinBanDetailLines(joinedAt, speakCount, nowSec) {
+	const lines = [];
+	const joinedAtSec = Number.isFinite(joinedAt) && joinedAt > 0 ? joinedAt : 0;
+	const nowSecSafe = Number.isFinite(nowSec) && nowSec > 0 ? nowSec : Math.floor(Date.now() / 1000);
+	if (joinedAtSec > 0) {
+		lines.push(`📅 <b>入群时间</b>: ${formatTimestamp(joinedAtSec).slice(0, 16)}（${formatRelativeTime(joinedAtSec, nowSecSafe)}）`);
+	}
+	if (Number.isInteger(speakCount) && speakCount >= 1) {
+		lines.push(`💬 <b>触发消息</b>: 入群后第 ${speakCount} 条消息`);
+	}
+	return lines;
+}
+
 // 拼装"处罚通知"完整正文(发送时用,未脱敏):JOIN_BAN_KEYWORD_NOTICE 常量逐字保留,
 // 被处理人行以独立拼接追加,避免改动常量影响其它引用点。
-function buildJoinBanNoticeBody(user, userId) {
-	return `${JOIN_BAN_KEYWORD_NOTICE}\n\n${buildJoinBanTargetLine(user, userId, false)}`;
+// detail 为可选第 3 参 { joinedAt, speakCount, nowSec }(2026-12 新增):
+//   结构 = 常量 → 空行 → 被处理人行 →(若有明细)入群时间行 → 触发消息行;
+//   缺省或全部无效时**只输出原有内容** → 旧 2 参调用向后兼容。
+function buildJoinBanNoticeBody(user, userId, detail) {
+	const lines = [JOIN_BAN_KEYWORD_NOTICE, '', buildJoinBanTargetLine(user, userId, false)];
+	const detailLines = detail
+		? buildJoinBanDetailLines(detail.joinedAt, detail.speakCount, detail.nowSec)
+		: [];
+	if (detailLines.length > 0) lines.push(...detailLines);
+	return lines.join('\n');
+}
+
+// 回调场景的明细数据读取(2026-12 新增):从 DB 读回"入群时间 + 本群发言次数",供回调就地编辑后的通知保留两行明细。
+// 两个读函数本身已吞掉异常并降级(0 / null),此处仍再包一层 try/catch ——
+//   回调里的任何读取问题都只允许"少显示一行明细",绝不允许阻断封禁/解封处置流程,也不允许向上抛错。
+// 返回值恒为对象:joinedAt(>0 有效,否则 0)/ speakCount(>=1 有效,否则 0)/ nowSec(相对时长基准时刻)。
+// refSec(可选)=相对时长基准时刻:回调场景传"通知消息自身发送时刻"(callbackQuery.message.date),
+//   这样编辑态与发送态括号内的相对时长逐字一致(否则管理员几小时后点按钮会显示成"3小时前",易被误读为进群时刻);
+//   refSec 缺失/非法(如 mock 未带 date)一律回退当前时刻,绝不产出 NaN 文案。
+async function loadJoinBanNoticeDetail(env, userId, chatId, refSec) {
+	let joinedAt = 0;
+	let speakCount = 0;
+	try {
+		const rawJoinedAt = await dbGetUserGroupJoinedAt(env, userId, chatId);
+		if (Number.isFinite(rawJoinedAt) && rawJoinedAt > 0) joinedAt = rawJoinedAt;
+	} catch (error) {
+		console.error(`[入群关键词回调] 读取入群时间失败(明细行省略): tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
+	}
+	try {
+		const rawSpeakCount = await dbGetUserGroupSpeakCount(env, userId, chatId);
+		if (Number.isInteger(rawSpeakCount) && rawSpeakCount >= 1) speakCount = rawSpeakCount;
+	} catch (error) {
+		console.error(`[入群关键词回调] 读取发言次数失败(明细行省略): tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
+	}
+	const nowSec = Number.isFinite(refSec) && refSec > 0 ? refSec : Math.floor(Date.now() / 1000);
+	return { joinedAt, speakCount, nowSec };
 }
 
 // 回调兜底:通过 TGID 反查被处理人姓名(取名字逻辑参考 getBanOperatorLabel)。
@@ -4498,7 +4555,7 @@ async function handleJoinBanKeyword(message, env, activityInfo) {
 	// ---- 处罚:2) 写本群状态"禁言" + 3) 回复被处罚的那条消息 ----
 	try {
 		await dbSetUserGroupStatus(env, userId, chatId, GROUP_MEMBER_STATUS.MUTED);
-		await sendTelegramMessage(chatId, buildJoinBanNoticeBody(from, userId), buildJoinBanNoticeKeyboard(chatId, userId), message.message_id);
+		await sendTelegramMessage(chatId, buildJoinBanNoticeBody(from, userId, { joinedAt, speakCount, nowSec }), buildJoinBanNoticeKeyboard(chatId, userId), message.message_id);
 		console.log(`[入群关键词] 命中并已禁言: tgid=${userId}, chatId=${chatId}, speakCount=${speakCount}, joinedAt=${joinedAt}, 状态=MUTED`);
 	} catch (error) {
 		console.error(`[入群关键词] 禁言后处理失败(禁言已生效): tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
@@ -4562,6 +4619,12 @@ async function handleJoinKeywordCallbackQuery(callbackQuery, env) {
 	// 被处理人对象(供编辑后的正文自证"处理的是谁"):优先 reply 快照,缺失时才 getChat 反查。
 	// 每个回调仅解析一次,ok/ban 两个分支共用,分支内部不再重复请求。
 	const targetUser = await resolveJoinBanCallbackTarget(message, userId);
+	// 2026-12 新增:就地编辑后的通知同样保留「入群时间 + 触发消息」两行明细(便于管理员事后追溯判断是否误封)。
+	// 位置在 targetUser 解析之后(不打乱既有解析顺序),ok/ban 两分支共用这一次读取;
+	// noticeDetail 读不到(0/null)时由 buildJoinBanDetailLines 自行省略对应行,绝不阻断处置流程。
+	// 相对时长基准传 message.date(通知消息自身发送时刻)→ 编辑态与发送态括号内相对时长逐字一致;
+	// message.date 缺失/非法时 loadJoinBanNoticeDetail 内部回退当前时刻(不出现 NaN)。
+	const noticeDetail = await loadJoinBanNoticeDetail(env, userId, chatId, message?.date);
 
 	if (action === 'ok') {
 		// 误封解封:解除本群封禁(幂等)+ 恢复全部发言权限 + 状态写回"健康"(不改联网黑名单)
@@ -4570,13 +4633,17 @@ async function handleJoinKeywordCallbackQuery(callbackQuery, env) {
 			await unbanUserInChat(chatId, userId);
 			await restrictUserInChat(chatId, userId);
 			await dbSetUserGroupStatus(env, userId, chatId, GROUP_MEMBER_STATUS.HEALTHY);
-			const editResult = await editMessageText(chatId, messageId,
-				`${JOIN_BAN_KEYWORD_NOTICE}
-
-${buildJoinBanTargetLine(targetUser, userId, false)}
-✅ <b>已执行 误封解封</b>
-👮 操作人: ${operatorMention}
-📌 本群状态: 已恢复发言`, removeButtons);
+			// 编辑后的正文 = 原文案常量 + 被处理人行 + (若有明细)两行明细 + 本次处置结果
+			const editLines = [
+				JOIN_BAN_KEYWORD_NOTICE,
+				'',
+				buildJoinBanTargetLine(targetUser, userId, false),
+				...buildJoinBanDetailLines(noticeDetail.joinedAt, noticeDetail.speakCount, noticeDetail.nowSec),
+				'✅ <b>已执行 误封解封</b>',
+				`👮 操作人: ${operatorMention}`,
+				'📌 本群状态: 已恢复发言'
+			];
+			const editResult = await editMessageText(chatId, messageId, editLines.join('\n'), removeButtons);
 			// 仅当通知确实已就地编辑出处理结果(editResult.ok 为真)才安排删除;
 			// 编辑失败(null / ok:false)则保留通知,便于管理员查看处理前状态。
 			if (editResult?.ok) {
@@ -4605,14 +4672,18 @@ ${buildJoinBanTargetLine(targetUser, userId, false)}
 		const blacklistLine = (result.success || result.alreadyExists)
 			? '已加入'
 			: `写入失败(${escapeHtml(String(result.message || '未知原因'))})`;
-		const editResult = await editMessageText(chatId, messageId,
-			`${JOIN_BAN_KEYWORD_NOTICE}
-
-${buildJoinBanTargetLine(targetUser, userId, true)}
-🔨 <b>已执行 永久封禁</b>
-👮 操作人: ${operatorMention}
-📌 联网黑名单: ${blacklistLine}
-🗑 违规消息: ${violationDeleted ? '已删除' : '未删除(可能已被删除或缺少消息ID)'}`, removeButtons);
+		// 编辑后的正文 = 原文案常量 + 被处理人行(脱敏) + (若有明细)两行明细 + 本次处置结果
+		const editLines = [
+			JOIN_BAN_KEYWORD_NOTICE,
+			'',
+			buildJoinBanTargetLine(targetUser, userId, true),
+			...buildJoinBanDetailLines(noticeDetail.joinedAt, noticeDetail.speakCount, noticeDetail.nowSec),
+			'🔨 <b>已执行 永久封禁</b>',
+			`👮 操作人: ${operatorMention}`,
+			`📌 联网黑名单: ${blacklistLine}`,
+			`🗑 违规消息: ${violationDeleted ? '已删除' : '未删除(可能已被删除或缺少消息ID)'}`
+		];
+		const editResult = await editMessageText(chatId, messageId, editLines.join('\n'), removeButtons);
 		// 仅当通知确实已就地编辑出处理结果(editResult.ok 为真)才安排删除;
 		// 编辑失败(null / ok:false)则保留通知,便于管理员查看处理前状态。
 		if (editResult?.ok) {
