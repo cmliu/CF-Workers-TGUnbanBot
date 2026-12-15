@@ -237,11 +237,16 @@ function normalizeGroupStatus(status) {
 	return GROUP_MEMBER_STATUS.HEALTHY;
 }
 
-// 解析 active_group_ids 字段(JSON 字符串)→ 规范化数组 [{ id, status, joinedAt }]:
-// - 旧格式(纯字符串数组 ["-1001", ...])→ 元素转 { id, status: '健康', joinedAt: 0 }(历史数据无状态/时间,默认健康+未知);
-// - 新格式({ id, status, joinedAt })→ 校验 status,非法值回退健康;
+// 解析 active_group_ids 字段(JSON 字符串)→ 规范化数组 [{ id, status, joinedAt, speakCount }]:
+// - 旧格式(纯字符串数组 ["-1001", ...])→ 元素转 { id, status: '健康', joinedAt: 0, speakCount: 0 }
+//   (历史数据无状态/时间/计数,默认健康+未知+零次发言);
+// - 新格式({ id, status, joinedAt, speakCount })→ 校验 status,非法值回退健康;
 //   joinedAt 为"最近一次入群时间戳(秒级)",缺失 / 非数字 / 负数 / 非整数 → 归一化为 0(未知);
+//   speakCount 为"该用户在该群的发言次数(非负整数)",缺失 / 非法 / 负数 / 小数 / 字符串 → 归一化为 0;
 // - 非法 JSON / 非数组 / 元素结构异常 → 返回空数组(上层重建,不抛错)。
+// ⚠️ 不变量:本函数是 active_group_ids 的唯一解析入口,凡"读数组 → 改部分字段 → 整数组写回"的路径
+//    (dbSetUserGroupStatus / dbBackfillUserGroupJoinedAt / recordUserActivity)都复用本函数结果,
+//    因此新增字段必须在此保留,否则写回时会把该字段清零(speakCount 即依赖此不变量)。
 function parseActiveGroups(rawStr) {
 	if (!rawStr) return [];
 	let parsed;
@@ -256,14 +261,17 @@ function parseActiveGroups(rawStr) {
 		if (typeof item === 'string') {
 			const id = item.trim();
 			if (id === '') continue;
-			groups.push({ id, status: GROUP_MEMBER_STATUS.HEALTHY, joinedAt: 0 });
+			groups.push({ id, status: GROUP_MEMBER_STATUS.HEALTHY, joinedAt: 0, speakCount: 0 });
 		} else if (item && typeof item === 'object' && (typeof item.id === 'string' || typeof item.id === 'number')) {
 			const id = String(item.id);
 			if (id === '') continue;
 			// joinedAt 归一化:仅正整数保留,其余(缺失/字符串/负数/小数/NaN/Infinity/0)一律 0
 			const rawJoinedAt = item.joinedAt;
 			const joinedAt = Number.isInteger(rawJoinedAt) && rawJoinedAt > 0 ? rawJoinedAt : 0;
-			groups.push({ id, status: normalizeGroupStatus(item.status), joinedAt });
+			// speakCount 归一化:仅非负整数保留,其余(缺失/字符串/负数/小数/NaN/Infinity)一律 0
+			const rawSpeakCount = item.speakCount;
+			const speakCount = Number.isInteger(rawSpeakCount) && rawSpeakCount > 0 ? rawSpeakCount : 0;
+			groups.push({ id, status: normalizeGroupStatus(item.status), joinedAt, speakCount });
 		}
 	}
 	return groups;
@@ -291,22 +299,57 @@ function mapTgStatusToGroupStatus(status, canSendMessages) {
 //   - "封禁"严格表述为"已被移出该群"(Telegram banChatMember 即踢出+禁止再加入),不用"账号被封";
 //   - "未在该群"覆盖三种成因:主动退群(left)、从未加入(400)、被踢且未重新加入(400);
 //     不臆断成因,统一按"当前不在该群成员列表中"表述,避免误标为封禁。
-// 返回 { icon, label, desc }:desc 为纯中文描述(不含树形前缀),由调用方统一挂 " └ " 树形行。
-function describeCurrentChatStatus(chatStatus) {
+// 返回 { icon, label, desc, detailLines }:desc 为纯中文描述(不含树形前缀),由调用方统一挂 " └ " 树形行;
+// detailLines(2026-11-25 新增)为附带明细行的 HTML 片段数组(同样不含树形前缀),由调用方插在 desc 之后。
+// ⚠️ 不变量:所有分支都必须返回 detailLines(非禁言态恒为空数组),调用方据此展开,避免 undefined 展开报错。
+function describeCurrentChatStatus(chatStatus, muteInfo) {
 	switch (chatStatus) {
 		case GROUP_MEMBER_STATUS.ADMIN:
-			return { icon: '👑', label: '管理员', desc: '本群管理成员，不受联网黑名单限制' };
-		case GROUP_MEMBER_STATUS.MUTED:
-			return { icon: '🔇', label: '禁言', desc: '已被限制发言权限（可查看消息，无法发言）' };
+			return { icon: '👑', label: '管理员', desc: '本群管理成员，不受联网黑名单限制', detailLines: [] };
+		case GROUP_MEMBER_STATUS.MUTED: {
+			// 2026-11-25 修订(用户定版):禁言态细分「永久 / 临时」直接承载在状态行 label 上,
+			// 不再单独输出"禁言类型"行;只有临时禁言才追加"解禁时间"明细行。
+			// 语义依据:Bot API ChatMemberRestricted.until_date 为「限制解除时间」,
+			//   **0 或缺失 = 永久限制**(Telegram 官方语义,不是"未知");且该字段只在 restricted 态出现,
+			//   故只在 MUTED 分支读取,避免其它态(administrator/kicked 等)的脏字段误判为临时禁言。
+			// 四分支(label 决定 + detailLines):
+			//   1) 未传 muteInfo(即拼装层取「💾本地记录」label 的那次单参调用)→ label 恒为「禁言」、
+			//      无任何细分行。原因:DB 本地记录行复用本函数取 label,本地记录没有 until_date 概念,
+			//      若此时给"永久/临时"会被误读为实时判断(红线:该行文案逐字不变);
+			//   2) untilDate 非正数 / 非有限(0、缺失、非法值)→ label「永久禁言」,按需求不展示解禁时间,
+			//      detailLines 为空(desc 即首条明细);
+			//   3) untilDate > now → label「临时禁言」+ detailLines 一行「⏰解禁时间: …（还剩X）」;
+			//   4) untilDate <= now(已到期但接口仍报受限)→ label 同「临时禁言」,该行给
+			//      "已过解禁时间，仍受限制",不谎报"还剩"。
+			// 为什么 detailLines 只在禁言态产出:其余状态没有"受限到期"概念,多出行会污染既有输出。
+			let label = '禁言';
+			const detailLines = [];
+			if (muteInfo && typeof muteInfo === 'object') {
+				const untilDate = Number.isFinite(muteInfo.untilDate) ? Math.floor(muteInfo.untilDate) : 0;
+				const nowSec = Number.isFinite(muteInfo.nowSec) ? muteInfo.nowSec : Math.floor(Date.now() / 1000);
+				if (untilDate <= 0) {
+					label = '永久禁言';
+				} else {
+					label = '临时禁言';
+					const untilText = formatTimestamp(untilDate).slice(0, 16);
+					if (untilDate <= nowSec) {
+						detailLines.push(`⏰<b>解禁时间</b>: ${untilText}（已过解禁时间，仍受限制）`);
+					} else {
+						detailLines.push(`⏰<b>解禁时间</b>: ${untilText}（还剩${formatRemainingTime(untilDate, nowSec)}）`);
+					}
+				}
+			}
+			return { icon: '🔇', label, desc: '已被限制发言权限（可查看消息，无法发言）', detailLines };
+		}
 		case GROUP_MEMBER_STATUS.BANNED:
-			return { icon: '🚫', label: '封禁', desc: '已被移出本群并禁止重新加入' };
+			return { icon: '🚫', label: '封禁', desc: '已被移出本群并禁止重新加入', detailLines: [] };
 		case GROUP_MEMBER_STATUS.WHITELISTED:
-			return { icon: '✅', label: '白名单', desc: '本群黑名单豁免成员' };
+			return { icon: '✅', label: '白名单', desc: '本群黑名单豁免成员', detailLines: [] };
 		case GROUP_MEMBER_STATUS.NOT_IN_CHAT:
-			return { icon: '➖', label: '未在该群', desc: '当前不在本群成员列表中' };
+			return { icon: '➖', label: '未在该群', desc: '当前不在本群成员列表中', detailLines: [] };
 		case GROUP_MEMBER_STATUS.HEALTHY:
 		default:
-			return { icon: '✅', label: '正常', desc: '账号在本群无异常限制，可正常发言' };
+			return { icon: '✅', label: '正常', desc: '账号在本群无异常限制，可正常发言', detailLines: [] };
 	}
 }
 
@@ -338,8 +381,10 @@ async function dbSetUserGroupStatus(env, tgid, chatId, status, joinedAt) {
 			existing.status = normalizedStatus;
 			// 仅在显式传入有效 joinedAt 时更新,避免把既有入群时间误清零
 			if (hasJoinedAt) existing.joinedAt = Math.floor(joinedAt);
+			// speakCount 原样保留(由 parseActiveGroups 归一化带回,本函数不改计数)
 		} else {
-			groups.push({ id: chatIdStr, status: normalizedStatus, joinedAt: hasJoinedAt ? Math.floor(joinedAt) : 0 });
+			// 新建元素:joinedAt 缺省 0(未知);speakCount 从 0 起算(本函数只改状态,不产生发言)
+			groups.push({ id: chatIdStr, status: normalizedStatus, joinedAt: hasJoinedAt ? Math.floor(joinedAt) : 0, speakCount: 0 });
 		}
 		await env.DB.prepare(
 			`INSERT INTO users (tgid, active_group_ids, created_at)
@@ -381,6 +426,25 @@ async function dbGetUserGroupJoinedAt(env, tgid, chatId) {
 	} catch (error) {
 		console.error('[DB] 读取入群时间失败:', error.message);
 		return 0;
+	}
+}
+
+// 读取用户在某群的"发言次数"(active_group_ids 元素的 speakCount,只读)。
+// 返回非负整数;!hasDb / 用户不存在 / 无该群记录 / 字段异常(缺失/负数/小数) → 返回 null,
+// 以便上层区分"无数据"(null,不展示)与"0 次"(用户在该群尚未发言,展示 0 次)。
+// 注意:parseActiveGroups 已把非法 speakCount 归一化为 0,故此处只需再校验非负整数即可。
+async function dbGetUserGroupSpeakCount(env, tgid, chatId) {
+	if (!hasDb(env)) return null;
+	try {
+		const row = await env.DB.prepare('SELECT active_group_ids FROM users WHERE tgid = ?').bind(String(tgid)).first();
+		if (!row || !row.active_group_ids) return null;
+		const groups = parseActiveGroups(row.active_group_ids);
+		const found = groups.find((g) => g.id === String(chatId));
+		if (!found) return null;
+		return Number.isInteger(found.speakCount) && found.speakCount >= 0 ? found.speakCount : 0;
+	} catch (error) {
+		console.error('[DB] 读取发言次数失败:', error.message);
+		return null;
 	}
 }
 
@@ -507,6 +571,32 @@ function formatRelativeTime(joinedAtSec, nowSec = Math.floor(Date.now() / 1000))
 	if (months > 0) parts.push(`${months}月`);
 	if (days > 0) parts.push(`${days}天`);
 	return `${parts.join('')}前`;
+}
+
+// 时间戳(epoch 秒)→ "剩余时长"文案(不含括号、无空格),2026-11-25 新增:
+// 与 formatTimestamp 配套,产出 /check 禁言"解禁时间"行中 "（还剩2小时）" 的 "还剩" 之后那段。
+// 规则(用户定稿,与 formatRelativeTime 排版风格一致,仅方向相反:一个往前数、一个往后数):
+//   - 非有限数 / diff<=0 → 空串(是否"已过期"由调用方判断,本函数不产出"已过期"文案,
+//     避免调用方误把"已过期"塞进"还剩…"括号里);
+//   - diff < 60 秒   → "不足1分钟";
+//   - diff < 3600 秒 → "N分钟"(N 向下取整);
+//   - diff < 86400 秒→ "N小时" / "N小时M分钟"(分钟为 0 时省略,不留 "0分钟" 尾巴);
+//   - 其余           → "N天" / "N天M小时"(小时为 0 时省略)。
+// 纯函数:只依赖入参(nowSec 缺省取当前秒),不读外部状态、不抛错。
+function formatRemainingTime(untilSec, nowSec = Math.floor(Date.now() / 1000)) {
+	if (!Number.isFinite(untilSec) || !Number.isFinite(nowSec)) return '';
+	const diffSec = Math.floor(untilSec - nowSec);
+	if (diffSec <= 0) return '';
+	if (diffSec < 60) return '不足1分钟';
+	if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟`;
+	if (diffSec < 86400) {
+		const hours = Math.floor(diffSec / 3600);
+		const minutes = Math.floor((diffSec % 3600) / 60);
+		return minutes > 0 ? `${hours}小时${minutes}分钟` : `${hours}小时`;
+	}
+	const days = Math.floor(diffSec / 86400);
+	const hours = Math.floor((diffSec % 86400) / 3600);
+	return hours > 0 ? `${days}天${hours}小时` : `${days}天`;
 }
 
 // 幂等建表 + 旧库列级升级(SQLite ALTER TABLE ADD COLUMN 补齐缺失列):
@@ -702,20 +792,28 @@ async function migrateFromKV(env) {
 
 // 记录用户活动:tgid 唯一标识,每次收到消息时更新资料快照 / 最后对话时间 / 活跃群组 / 消息计数。
 // 群聊(chat.type 为 group/supergroup)才把 chat.id 并入活跃群组数组;私聊只更新档案与时间。
+// 2026-10 新增"按群发言次数"(active_group_ids 元素 speakCount):
+//   - 群聊:本条消息即一次发言 → 本群元素 speakCount = (已有值||0) + 1;新元素 speakCount 从 1 起算
+//     (joinedAt 仍置 0:发言 ≠ 入群,严禁在发言路径写入 now);
+//   - 私聊:不触碰 active_group_ids,speakCount 不涉及;
+//   - ⚠️ 计数与"资料快照/消息计数"共用同一次 UPSERT(INSERT ... ON CONFLICT DO UPDATE),
+//     绝不为计数额外增加一次写库;
+//   - 返回 { speakCount, isGroupChat }:群聊返回"本群自增后的发言次数"(以实际写库值为准,写库失败返回 0),
+//     私聊/无 DB/异常一律返回 { speakCount: 0, isGroupChat: false }。契约:永不向上抛错。
 async function recordUserActivity(message, env) {
-	if (!isDbReady(env)) return;
+	if (!isDbReady(env)) return { speakCount: 0, isGroupChat: false };
 	const from = message?.from;
-	if (!from || from.id === undefined || from.id === null) return;
+	if (!from || from.id === undefined || from.id === null) return { speakCount: 0, isGroupChat: false };
 	const chat = message?.chat;
 	const tgid = String(from.id);
 	const now = Math.floor(Date.now() / 1000);
 	const isGroupChat = chat?.type === 'group' || chat?.type === 'supergroup';
 
 	if (isGroupChat && chat?.id !== undefined && chat.id !== null) {
-		// 群聊:先读活跃群组数组(元素 {id, status}),合并当前群后写回。
+		// 群聊:先读活跃群组数组(元素 {id, status, joinedAt, speakCount}),合并当前群后写回。
 		// 收到消息说明该用户当前在本群可发言 → 刷新本群状态为"健康"
 		// (曾被禁言/封禁的用户若恢复发言,再次发言时状态自动回正)。
-		// 已知竞态:同一用户并发在多个群发言时,读-改-写可能丢失一个群 ID
+		// 已知竞态:同一用户并发在多个群发言时,读-改-写可能丢失一个群 ID / 丢失若干次计数
 		// (概率极低:单用户消息经 Webhook 串行到达,且群数量有限;如需严格可改规范化子表)。
 		const chatIdStr = String(chat.id);
 		let groupIds = [];
@@ -740,11 +838,17 @@ async function recordUserActivity(message, env) {
 		if (isAdmin) {
 			await dbClearBlacklistStatus(env, tgid);
 		}
+		// 本群发言计数自增:已有元素 → 已有值(经 parseActiveGroups 归一化) + 1;新元素 → 1
+		const prevSpeakCount = existingGroup && Number.isInteger(existingGroup.speakCount) && existingGroup.speakCount > 0
+			? existingGroup.speakCount
+			: 0;
+		const nextSpeakCount = prevSpeakCount + 1;
 		if (existingGroup) {
 			existingGroup.status = refreshedStatus;
+			existingGroup.speakCount = nextSpeakCount;
 		} else {
-			// 新群组元素:joinedAt 置 0(未知);发言 ≠ 入群,严禁在此写入 now。
-			groupIds.push({ id: chatIdStr, status: refreshedStatus, joinedAt: 0 });
+			// 新群组元素:joinedAt 置 0(未知);发言 ≠ 入群,严禁在此写入 now。speakCount 从 1 起算。
+			groupIds.push({ id: chatIdStr, status: refreshedStatus, joinedAt: 0, speakCount: nextSpeakCount });
 		}
 
 		try {
@@ -762,7 +866,9 @@ async function recordUserActivity(message, env) {
 			).bind(tgid, from.first_name || '', from.last_name || '', from.username || '', from.is_bot ? 1 : 0, now, JSON.stringify(groupIds), now).run();
 		} catch (error) {
 			console.error('[DB] 记录用户活动失败(群聊):', error.message);
+			return { speakCount: 0, isGroupChat: true };
 		}
+		return { speakCount: nextSpeakCount, isGroupChat: true };
 	} else {
 		// 私聊/其他:仅更新档案与时间,不触碰 active_group_ids(避免覆盖既有群记录)
 		try {
@@ -780,6 +886,7 @@ async function recordUserActivity(message, env) {
 		} catch (error) {
 			console.error('[DB] 记录用户活动失败(私聊):', error.message);
 		}
+		return { speakCount: 0, isGroupChat: false };
 	}
 }
 
@@ -1579,6 +1686,10 @@ export default {
 		const url = new URL(request.url);
 		AD_VOTE_THRESHOLD = parseInt(env.AD_VOTE_THRESHOLD) || AD_VOTE_THRESHOLD;
 		AD_GROUP_RULES = String(env.AD_GROUP_RULES || '').trim() || AD_GROUP_RULES;
+		// 新人入群关键词拦截(仅主群):env 覆盖 → 编译正则;空配置用默认规则,
+		// 编译失败回退默认规则再试,仍失败则置 null(本功能禁用),全程不抛错。
+		JOIN_BAN_KEYWORD_PATTERN = String(env.JOIN_BAN_KEYWORD_PATTERN || '').trim() || JOIN_BAN_KEYWORD_DEFAULT_PATTERN;
+		joinBanKeywordRegex = resolveJoinBanKeywordRegex(JOIN_BAN_KEYWORD_PATTERN);
 		AD_AI_MODELS = resolveAdAiModels(env.AD_AI_MODEL); // 整体替换模型列表(逗号分隔/JSON 数组/单模型;空回退内置默认)
 		AD_AI_TIMEOUT_MS = parseInt(env.AD_AI_TIMEOUT_MS) || AD_AI_TIMEOUT_MS;
 		TG_API_ID = env.TG_API_ID || TG_API_ID, TG_API_HASH = env.TG_API_HASH || TG_API_HASH;
@@ -1633,12 +1744,17 @@ export default {
 
 				// 处理消息
 				if (update.message) {
-					// 数据库版:对所有收到消息的 tgid 记录活动(资料快照/最后对话时间/活跃群组/消息计数)
-					await recordUserActivity(update.message, env);
-					await handleMessage(update.message, env, ctx);
+					// 数据库版:对所有收到消息的 tgid 记录活动(资料快照/最后对话时间/活跃群组/消息计数)。
+					// 返回值 { speakCount, isGroupChat }:群聊时为"本群自增后的发言次数"(新人关键词拦截依赖它),
+					// 私聊/无 DB/异常时为 { speakCount: 0, isGroupChat: false };该函数永不抛错。
+					const activityInfo = await recordUserActivity(update.message, env);
+					await handleMessage(update.message, env, ctx, activityInfo);
 				} else if (update.callback_query) {
-					// 优先处理联网查杀按钮回调(cmk: 前缀),未被消费再交给 /ad 投票回调
-					const consumed = await handleNetworkKillCallbackQuery(update.callback_query, env);
+					// 依次尝试:入群关键词处罚按钮(jkb:)→ 联网查杀按钮(cmk:)→ /ad 投票回调(adv:)
+					let consumed = await handleJoinKeywordCallbackQuery(update.callback_query, env);
+					if (!consumed) {
+						consumed = await handleNetworkKillCallbackQuery(update.callback_query, env);
+					}
 					if (!consumed) {
 						await handleAdCallbackQuery(update.callback_query, env);
 					}
@@ -2009,6 +2125,179 @@ async function markUserGroupStatus(env, userId, status, chatId) {
 	}
 }
 
+// ---- 新人入群关键词拦截(仅主群,2026-10 新增) ----
+// 语义:新人在主群"入群后的前 2 条消息"里说出风险关键词(默认:单字数字 / 打招呼话术 / 典型广告模板)→ 自动禁言,
+// 并提示用户私聊发送完整解封口令(自助解封链路既有,不在此重复实现)。
+// 默认关键词正则:env.JOIN_BAN_KEYWORD_PATTERN 可覆盖(与 AD_GROUP_RULES 的覆盖方式一致);
+// 配置为空/全空白 → 用默认;正则编译失败 → 回退默认再试;再失败 → 禁用本功能并 console.error(绝不抛错)。
+const JOIN_BAN_KEYWORD_DEFAULT_PATTERN = '^(1|2|3|4|5|6|7|8|9|0|在吗|大家好|嗨|hello|大家好呀|哈喽|.*十年资深程序员.*)$';
+// 入群时间守卫:仅"入群不超过该秒数"的用户参与判定(默认 7 天)。
+// 原因:升级后存量老用户的 speakCount 一律从 0 起算,若只判断"发言次数 <= 2",老用户说一句"在吗"就会被误封;
+//       加入"入群时间在本窗口内"的守卫后,本功能只对新人生效(joinedAt === 0 未知 → 不触发,宁放不误)。
+const JOIN_BAN_KEYWORD_MAX_JOIN_AGE_SECONDS = 7 * 24 * 60 * 60;
+// 实际生效的关键词正则字符串(fetch 阶段按 env 覆盖;保留字符串便于日志排查)
+let JOIN_BAN_KEYWORD_PATTERN = JOIN_BAN_KEYWORD_DEFAULT_PATTERN;
+// 编译后的正则(无 /g 标志,test 无状态);null = 未编译或编译失败,本功能禁用
+let joinBanKeywordRegex = null;
+// 命中处罚的群内提示文案(reply 到触发的那条消息)。
+// 2026-11 调整:文案不再内嵌完整解封口令,改为"私聊我自助解封"的泛指表述——
+//   普通成员可通过私聊自助解封链路自行处理,群内管理员也可直接点下方操作按钮一键处置;
+//   文案未承诺"发 /unban 即可解封",与私聊 /unban 仅回欢迎词的实际行为不冲突。
+const JOIN_BAN_KEYWORD_NOTICE = '🚫 <b>疑似广告账号，已自动禁言</b>\n\n如系误判，请私聊我自助解封';
+// 处罚通知下方的管理员操作按钮(callback_data 前缀 jkb:):
+//   误封解封 → jkb:ok:<chatId>:<userId>   解除本群禁言 + 写回"健康"
+//   永久封禁 → jkb:ban:<chatId>:<userId>  删除违规消息 + 踢出 + 写入联网黑名单
+// 仅当前主群管理员可点(回调内以 checkIfUserIsAdminInChat 校验);点击后编辑原消息写操作人并移除按钮。
+// 长度约束:Telegram callback_data 上限 64 字节,`jkb:ok:-1001234567890123:1234567890` 约 36 字节,安全。
+const JOIN_BAN_BUTTON_PREFIX = 'jkb:';
+
+// 构建处罚通知的管理员操作键盘(误封解封 / 永久封禁)
+function buildJoinBanNoticeKeyboard(chatId, userId) {
+	return {
+		inline_keyboard: [[
+			{ text: '✅ 误封解封', callback_data: `${JOIN_BAN_BUTTON_PREFIX}ok:${chatId}:${userId}` },
+			{ text: '🔨 永久封禁', callback_data: `${JOIN_BAN_BUTTON_PREFIX}ban:${chatId}:${userId}` }
+		]]
+	};
+}
+
+// 处罚通知正文里的"被处理人"行:群内通知必须自带姓名 + TGID。
+// 原因:被处理人常会自行删除违规消息,通知 reply 的原文随之变成"已删除消息",
+//       管理员此后就完全无法确认被封的是谁,故通知正文必须自证身份。
+// masked=false → 原名(formatUserLabel);masked=true → 脱敏名(formatBannedUserLabel,首尾保留、TGID 完整)。
+// 注意:上面两个 helper 内部已对名字与 TGID 做过 escapeHtml,此处**严禁再整体 escapeHtml**(会破坏 <a>/<code>)。
+// user 缺失或无 id 时退化为仅展示 TGID,绝不抛错。
+function buildJoinBanTargetLine(user, userId, masked) {
+	const label = masked ? formatBannedUserLabel(user) : formatUserLabel(user);
+	const safeLabel = label || `(<code>${escapeHtml(String(userId == null ? '' : userId))}</code>)`;
+	return `👤 <b>被处理人</b>: ${safeLabel}`;
+}
+
+// 拼装"处罚通知"的两行明细(2026-12 新增):进群时长 + 本条触发消息是入群后第几条。
+// 动机:管理员只看「疑似广告账号，已自动禁言」无法判断是不是误封(新人 1 小时内说「在吗」多为误伤),
+//       补上"进群多久 + 第几条消息"即可在群里直接判断,不必先去 /check 翻档案。
+// 纯函数、绝不抛错;任一项无效(joinedAt<=0 / speakCount<1)→ 省略对应行,可能返回空数组(调用方按"无明细"处理)。
+// 行内容全部由代码生成(数字 + 固定中文),无用户可控文本,按项目既有惯例不做 escapeHtml(否则 <b> 会被转义)。
+// 口径与 /check 完全一致:入群时间行 = 📅 <b>入群时间</b>: YYYY-MM-DD HH:MM（相对时长）;
+//   触发消息行 = 💬 <b>触发消息</b>: 入群后第 N 条消息(emoji 直贴、label 加粗、半角冒号+空格、相对时长置于全角括号内无空格)。
+// nowSec 语义 = 相对时长的**参考时刻**(非"当前时刻"):发送态=命中当时(handleJoinBanKeyword 的 nowSec 局部量);
+//   回调编辑态=通知消息自身发送时刻(callbackQuery.message.date),保证同一消息编辑前后括号内相对时长逐字一致;
+//   缺失/非法(<=0、NaN、非数字)→ 回退 Date.now()(绝不产出 NaN 文案)。
+function buildJoinBanDetailLines(joinedAt, speakCount, nowSec) {
+	const lines = [];
+	const joinedAtSec = Number.isFinite(joinedAt) && joinedAt > 0 ? joinedAt : 0;
+	const nowSecSafe = Number.isFinite(nowSec) && nowSec > 0 ? nowSec : Math.floor(Date.now() / 1000);
+	if (joinedAtSec > 0) {
+		lines.push(`📅 <b>入群时间</b>: ${formatTimestamp(joinedAtSec).slice(0, 16)}（${formatRelativeTime(joinedAtSec, nowSecSafe)}）`);
+	}
+	if (Number.isInteger(speakCount) && speakCount >= 1) {
+		lines.push(`💬 <b>触发消息</b>: 入群后第 ${speakCount} 条消息`);
+	}
+	return lines;
+}
+
+// 拼装"处罚通知"完整正文(发送时用,未脱敏):JOIN_BAN_KEYWORD_NOTICE 常量逐字保留,
+// 被处理人行以独立拼接追加,避免改动常量影响其它引用点。
+// detail 为可选第 3 参 { joinedAt, speakCount, nowSec }(2026-12 新增):
+//   结构 = 常量 → 空行 → 被处理人行 →(若有明细)入群时间行 → 触发消息行;
+//   缺省或全部无效时**只输出原有内容** → 旧 2 参调用向后兼容。
+function buildJoinBanNoticeBody(user, userId, detail) {
+	const lines = [JOIN_BAN_KEYWORD_NOTICE, '', buildJoinBanTargetLine(user, userId, false)];
+	const detailLines = detail
+		? buildJoinBanDetailLines(detail.joinedAt, detail.speakCount, detail.nowSec)
+		: [];
+	if (detailLines.length > 0) lines.push(...detailLines);
+	return lines.join('\n');
+}
+
+// 回调场景的明细数据读取(2026-12 新增):从 DB 读回"入群时间 + 本群发言次数",供回调就地编辑后的通知保留两行明细。
+// 两个读函数本身已吞掉异常并降级(0 / null),此处仍再包一层 try/catch ——
+//   回调里的任何读取问题都只允许"少显示一行明细",绝不允许阻断封禁/解封处置流程,也不允许向上抛错。
+// 返回值恒为对象:joinedAt(>0 有效,否则 0)/ speakCount(>=1 有效,否则 0)/ nowSec(相对时长基准时刻)。
+// refSec(可选)=相对时长基准时刻:回调场景传"通知消息自身发送时刻"(callbackQuery.message.date),
+//   这样编辑态与发送态括号内的相对时长逐字一致(否则管理员几小时后点按钮会显示成"3小时前",易被误读为进群时刻);
+//   refSec 缺失/非法(如 mock 未带 date)一律回退当前时刻,绝不产出 NaN 文案。
+async function loadJoinBanNoticeDetail(env, userId, chatId, refSec) {
+	let joinedAt = 0;
+	let speakCount = 0;
+	try {
+		const rawJoinedAt = await dbGetUserGroupJoinedAt(env, userId, chatId);
+		if (Number.isFinite(rawJoinedAt) && rawJoinedAt > 0) joinedAt = rawJoinedAt;
+	} catch (error) {
+		console.error(`[入群关键词回调] 读取入群时间失败(明细行省略): tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
+	}
+	try {
+		const rawSpeakCount = await dbGetUserGroupSpeakCount(env, userId, chatId);
+		if (Number.isInteger(rawSpeakCount) && rawSpeakCount >= 1) speakCount = rawSpeakCount;
+	} catch (error) {
+		console.error(`[入群关键词回调] 读取发言次数失败(明细行省略): tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
+	}
+	const nowSec = Number.isFinite(refSec) && refSec > 0 ? refSec : Math.floor(Date.now() / 1000);
+	return { joinedAt, speakCount, nowSec };
+}
+
+// 回调兜底:通过 TGID 反查被处理人姓名(取名字逻辑参考 getBanOperatorLabel)。
+// 返回可直接喂给 formatUserLabel 的 user 形状对象(含 id);失败/查不到姓名 → null(调用方降级为纯 TGID)。
+// 必须独立调 getChat:不复用 getChatInfoCached(其 fallback 是群组语义)、也不复用 getChatInfoFromId(丢 last_name 且无 id)。
+async function fetchJoinBanTargetUser(userId) {
+	const tgid = String(userId == null ? '' : userId).trim();
+	if (!/^\d+$/.test(tgid)) return null;
+	try {
+		const url = `https://api.telegram.org/bot${BOT_TOKEN}/getChat`;
+		const response = await fetch(url, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ chat_id: tgid })
+		});
+		const result = await response.json();
+		if (!response.ok || !result?.result) return null;
+		const chat = result.result;
+		const firstName = typeof chat.first_name === 'string' ? chat.first_name : '';
+		const lastName = typeof chat.last_name === 'string' ? chat.last_name : '';
+		const username = typeof chat.username === 'string' ? chat.username : '';
+		// 三种名字来源全空 → 视为查不到,交给调用方降级为纯 TGID
+		if (!firstName && !lastName && !username) return null;
+		return { id: chat.id ?? Number(tgid), first_name: firstName, last_name: lastName, username };
+	} catch (error) {
+		// 反查失败仅降级展示(退化为纯 TGID),绝不影响按钮本身的处置结果
+		console.log(`[入群关键词回调] 反查被处理人姓名失败(tgid=${tgid}):`, error.message);
+		return null;
+	}
+}
+
+// 回调里还原"被处理人"对象,优先级:
+//   1) message.reply_to_message.from —— 通知以 reply 形式挂在违规消息上,即使原文已被删除,
+//      Telegram 仍保留该结构(零网络开销,且名字是处罚当时的快照,最准);
+//   2) getChat 反查 —— reply 结构缺失时的一次性兜底(每个回调仅执行一次,不重复请求);
+//   3) 均失败 → null,由 buildJoinBanTargetLine 退化为 (<code>TGID</code>)。
+async function resolveJoinBanCallbackTarget(message, userId) {
+	const replyFrom = message?.reply_to_message?.from;
+	if (replyFrom && replyFrom.id !== undefined && replyFrom.id !== null) {
+		return replyFrom;
+	}
+	return await fetchJoinBanTargetUser(userId);
+}
+
+// 编译入群关键词正则(纯逻辑,无 IO,可单测):
+// - 入参先 String()+trim;空 → 用默认规则;
+// - 编译失败 → console.error 后回退默认规则重试;
+// - 默认规则仍失败(理论上不可能)→ 返回 null 表示本功能禁用,调用方按"不触发"处理。永不抛错。
+function resolveJoinBanKeywordRegex(pattern) {
+	const raw = String(pattern == null ? '' : pattern).trim();
+	const source = raw || JOIN_BAN_KEYWORD_DEFAULT_PATTERN;
+	try {
+		return new RegExp(source);
+	} catch (error) {
+		console.error(`[入群关键词] 正则编译失败，回退默认规则: pattern=${source}, error=${error && error.message}`);
+	}
+	try {
+		return new RegExp(JOIN_BAN_KEYWORD_DEFAULT_PATTERN);
+	} catch (error) {
+		console.error(`[入群关键词] 默认正则编译失败，本功能已禁用: error=${error && error.message}`);
+		return null;
+	}
+}
+
 // 入群即时建档 + 记录入群时间:收到进群消息时,确保新入群真人在"本群"有用户记录(仅补写"健康"档),
 // 并写入"最近一次入群时间戳"(秒级,active_group_ids 元素 joinedAt);只有"进群消息"才会触发该时间更新,不等其发言。
 // 定位:既有"发言建档"(recordUserActivity)依赖成员先发言才入库;而入群服务消息的 from 是"拉人者"而非
@@ -2071,25 +2360,38 @@ async function getManagedGroupUser(userId) {
 }
 
 // 查询某用户在"指定单个群"的实时群内状态(/check 群内顺带展示用,2026-09-23 新增):
-// 返回 GROUP_MEMBER_STATUS 之一(含 NOT_IN_CHAT);任何异常都不抛错,按"未在该群"降级。
+// 返回 { status, mutedUntil }(2026-11-25 起返回对象,此前直接返回状态字符串):
+//   - status:GROUP_MEMBER_STATUS 之一(含 NOT_IN_CHAT),语义与改造前完全一致;
+//   - mutedUntil:秒级"解禁时间戳",仅当 status===MUTED 且接口给出有效 until_date 时 > 0,其余一律 0。
+// 任何异常都不抛错,按"未在该群"降级。
 // 判定链:
 //   1) getChatMember 抛错(含 HTTP 400:用户不在群/群不存在)→ 未在该群;
 //   2) result.ok === false → 未在该群;
 //   3) 取 result.status('left'/'kicked'/'member'/'restricted'/'administrator'/'creator')与 can_send_messages
 //      走 mapTgStatusToGroupStatus;其中 'left' 明确表示已离开 → 未在该群(优先于"健康"兜底)。
+// mutedUntil 取值依据(2026-11-25):Bot API ChatMemberRestricted.until_date 为「限制解除时间」,
+//   **0 或缺失 = 永久限制**(不是"未知");且该字段只在 restricted 态出现,故只在 MUTED 时读取,
+//   避免其它态(member/administrator/kicked)的脏字段被误判为"临时禁言"。
 // 说明:DB 本地记录(dbGetUserGroupStatus)仅作辅助,不参与本函数判定——DB 可能滞后于 Telegram 实时状态,
 // "当前群组状态"以实时接口为准,DB 记录转而作为提示明细("本地记录: xxx")由上层拼装。
 async function resolveUserGroupStatusInChat(chatId, userId) {
 	try {
 		const statusResult = await checkUserStatusInChat(chatId, userId);
-		if (!statusResult?.result) return GROUP_MEMBER_STATUS.NOT_IN_CHAT;
+		if (!statusResult?.result) return { status: GROUP_MEMBER_STATUS.NOT_IN_CHAT, mutedUntil: 0 };
 		const member = statusResult.result;
-		if (member.status === 'left') return GROUP_MEMBER_STATUS.NOT_IN_CHAT;
-		return mapTgStatusToGroupStatus(member.status, member.can_send_messages);
+		if (member.status === 'left') return { status: GROUP_MEMBER_STATUS.NOT_IN_CHAT, mutedUntil: 0 };
+		const status = mapTgStatusToGroupStatus(member.status, member.can_send_messages);
+		// until_date 仅在禁言态有意义:Number.isFinite 过滤掉 undefined/null/字符串/NaN/Infinity 脏值
+		const mutedUntil = status === GROUP_MEMBER_STATUS.MUTED
+			&& Number.isFinite(member.until_date)
+			&& member.until_date > 0
+			? Math.floor(member.until_date)
+			: 0;
+		return { status, mutedUntil };
 	} catch (error) {
 		// getChatMember 失败(用户不在群 400 / 网络异常)统一按"未在该群"降级,不阻断 /check 主流程
 		console.log(`查询用户群内状态失败(chat ${chatId}, user ${userId}):`, error.message);
-		return GROUP_MEMBER_STATUS.NOT_IN_CHAT;
+		return { status: GROUP_MEMBER_STATUS.NOT_IN_CHAT, mutedUntil: 0 };
 	}
 }
 
@@ -3629,7 +3931,7 @@ async function dbBackfillUserGroupJoinedAt(env, tgid, chatId, joinedAt) {
 		const idx = groups.findIndex((g) => g.id === chatIdStr);
 		if (idx < 0) return false; // 元素不存在 → 不建档
 		if (Number.isInteger(groups[idx].joinedAt) && groups[idx].joinedAt > 0) return false; // 只增不改
-		groups[idx].joinedAt = ts; // status 原样保留
+		groups[idx].joinedAt = ts; // status / speakCount 原样保留(仅改 joinedAt)
 		await env.DB.prepare(
 			`INSERT INTO users (tgid, active_group_ids, created_at)
 			 VALUES (?, ?, ?)
@@ -3732,7 +4034,13 @@ async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 	let mtpPending = null;
 	if (options.chatInfo) {
 		const currentChatId = options.chatInfo.id;
-		const liveStatus = await resolveUserGroupStatusInChat(currentChatId, tgidToCheck);
+		// 2026-11-25:探测层改为返回 { status, mutedUntil },此处对"字符串 / 对象"两种返回形态都兼容
+		// (QA 沙箱桩历史上直接返回状态字符串,旧返回形态不得被打破;非对象一律按字符串处理,
+		//  mutedUntil 缺失/非有限时按 0 = 永久禁言兜底,与"接口未给出解禁时间"语义一致)。
+		// liveStatus 变量名保持不变,下方 dbGetUserGroupStatus 比对逻辑继续使用,零改动。
+		const liveProbe = await resolveUserGroupStatusInChat(currentChatId, tgidToCheck);
+		const liveStatus = (liveProbe && typeof liveProbe === 'object') ? liveProbe.status : liveProbe;
+		const liveMutedUntil = (liveProbe && typeof liveProbe === 'object' && Number.isFinite(liveProbe.mutedUntil)) ? liveProbe.mutedUntil : 0;
 		// DB 本地记录:仅在与实时状态不同且确实存在记录时,作为提示明细附在状态行下
 		let statusNote = '';
 		if (options.env) {
@@ -3761,12 +4069,17 @@ async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 				console.error('[MTProto] /check 占位判定异常(已忽略):', error?.message);
 			}
 		}
-		const described = describeCurrentChatStatus(liveStatus);
+		const described = describeCurrentChatStatus(liveStatus, { untilDate: liveMutedUntil });
 		responseMessage += `🧭 <b>当前群组状态:</b> ${described.icon} <b>${described.label}</b>\n`;
 		// 树形层级排版(与下方"联网黑名单"区块完全同手法):明细行先收集进数组再统一挂靠在状态行下,
-		// 非末行前缀 " ├ "、末行前缀 " └ ";顺序 = 状态说明 desc → 入群时间(仅 joinedAtSec>0)→ 本地记录 statusNote。
+		// 非末行前缀 " ├ "、末行前缀 " └ ";顺序 = 状态说明 desc → 入禁言细分(类型/解禁时间,仅禁言态)
+		// → 入群时间(仅 joinedAtSec>0)→ 本群发言 → 本地记录 statusNote。
 		// 仅 desc 单行时仍输出 " └ "(与改造前一致),向后兼容既有输出。
 		const statusDetailLines = [escapeHtml(described.desc)];
+		// 2026-11-25 新增:禁言态细分行(🔒/⏱ 永久禁言、⏰ 解禁时间),位置固定在 desc 之后、入群时间之前。
+		// 行内容全部由代码生成(常量中文 + 数字),无用户可控文本,按项目既有惯例不做 escapeHtml
+		//(否则 <b> 会被转义成 &lt;b&gt;,加粗失效)。非禁言态 detailLines 为空数组 → 本行不产生任何输出。
+		if (Array.isArray(described.detailLines)) statusDetailLines.push(...described.detailLines);
 		if (joinedAtSec > 0) {
 			// 该行内容全部由代码生成(数字 + 固定中文),无用户可控文本,故无需 escapeHtml;
 			// 格式:📅<b>入群时间</b>: YYYY-MM-DD HH:MM（相对时长）—— 加粗在 label、冒号半角+空格、时长无空格、括号全角。
@@ -3775,6 +4088,17 @@ async function buildBanlistCheckResponse(tgidToCheck, options = {}) {
 			// [MTProto] 存在但 joinedAt<=0 且通道可用 → 占位行(与入群时间行同位置;后台完成后 editMessageText
 			// 逐字替换本行, 行数恒为 1, 不增删行、不改 ├/└ 前缀, 树形结构稳定)。
 			statusDetailLines.push(MTPROTO_QUERYING_LINE);
+		}
+		// 本群发言次数(2026-10 新增):仅当本群元素存在且能读到 speakCount(返回非 null)时展示该行,
+		// 无记录/未找到/字段非法 → 整行不输出(不做"本群发言: 未知"兜底)。
+		// 位置 = 入群时间行(或 MTProto 占位行)之后、本地记录行之前,不改动既有 ├/└ 树形逻辑。
+		// 行内容全部由代码生成(非负整数 + 固定中文),无用户可控文本,故无需 escapeHtml;
+		// 格式:💬<b>本群发言</b>: N 次 —— 加粗在 label、冒号半角+空格,与入群时间行风格一致。
+		if (options.env) {
+			const speakCount = await dbGetUserGroupSpeakCount(options.env, tgidToCheck, currentChatId);
+			if (speakCount !== null) {
+				statusDetailLines.push(`💬<b>本群发言</b>: ${speakCount} 次`);
+			}
 		}
 		if (statusNote) {
 			statusDetailLines.push(statusNote);
@@ -4119,7 +4443,263 @@ async function handleNewChatMemberBots(message, env) {
 	return true;
 }
 
-async function handleMessage(message, env, ctx) {
+// 新人入群关键词拦截(仅主群,2026-10 新增):判断当前消息是否需要"按可疑广告账号自动禁言"。
+// 触发条件(必须全部满足):
+//   a) 群聊(group/supergroup)且为本机器人管理的主群(isMainGroup);
+//   b) 本群发言次数 speakCount ∈ [1, 2](入群后前 2 条消息,由 recordUserActivity 返回值提供);
+//   c) 文本取 message.text,为空取 message.caption;命中 JOIN_BAN_KEYWORD_PATTERN 编译出的正则;
+//   d) 发送者不是本主群管理员(checkIfUserIsAdminInMainGroup 为 false);
+//   e) 本群记录状态不是 白名单 / 禁言 / 封禁(避免重复处罚 + 白名单豁免);无记录(null)视为可处理;
+//   f) 入群时间守卫:joinedAt > 0 且 now - joinedAt <= JOIN_BAN_KEYWORD_MAX_JOIN_AGE_SECONDS;
+//      joinedAt === 0(未知)或已超窗口 → 不触发(防"存量老用户计数从 0 起算"被误封)。
+// 处罚动作(muteChatMember → 写"禁言"状态 → reply 提示)按顺序执行,try/catch 包住,失败只记日志不抛错。
+// 返回 true 表示"本函数已消费该消息"(命中并处理 / 命中但处罚分支已给出结论),调用方应 return 终止后续流程;
+// 返回 false 表示未命中,继续走既有流程。
+async function handleJoinBanKeyword(message, env, activityInfo) {
+	const chat = message?.chat;
+	const from = message?.from;
+	if (!chat || !from) return false;
+	// a) 群聊 + 本群是主群
+	if (chat.type !== 'group' && chat.type !== 'supergroup') return false;
+	const chatId = chat.id;
+	const userId = from.id;
+	if (chatId === undefined || chatId === null) return false;
+	if (userId === undefined || userId === null) return false;
+	if (!isMainGroup(chatId)) return false;
+	// b) 发言次数守卫:仅入群后前 2 条消息(1 或 2 次)
+	const speakCount = Number.isInteger(activityInfo?.speakCount) && activityInfo.speakCount > 0
+		? activityInfo.speakCount
+		: 0;
+	if (speakCount < 1 || speakCount > 2) return false;
+	// 正则未编译成功(配置非法且默认规则也失败)→ 功能禁用,不触发
+	const regex = joinBanKeywordRegex;
+	if (!regex) return false;
+	// c) 文本命中:优先 text,caption 兜底(纯图/视频消息的说明文字同样参与判定)
+	const rawText = (typeof message.text === 'string' && message.text !== '')
+		? message.text
+		: (typeof message.caption === 'string' ? message.caption : '');
+	if (!rawText || rawText.trim() === '') return false;
+	let hit = false;
+	try {
+		hit = regex.test(rawText);
+	} catch (error) {
+		console.error(`[入群关键词] 正则匹配异常(已忽略): chatId=${chatId}, tgid=${userId}, error=${error && error.message}`);
+		return false;
+	}
+	if (!hit) return false;
+	// d) 管理员豁免(查询失败按"非管理员"处理,但随后仍受 e/f 守卫约束)
+	try {
+		if (await checkIfUserIsAdminInMainGroup(userId, chatId)) {
+			console.log(`[入群关键词] 跳过:发送者为本群管理员 tgid=${userId}, chatId=${chatId}, speakCount=${speakCount}`);
+			return false;
+		}
+	} catch (error) {
+		console.error(`[入群关键词] 管理员判定失败(按非管理员继续): tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
+	}
+	// e) 本群状态守卫:白名单/禁言/封禁 → 已处罚或已豁免,不重复处理;无记录(null)视为可处理
+	let recordedStatus = null;
+	try {
+		recordedStatus = await dbGetUserGroupStatus(env, userId, chatId);
+	} catch (error) {
+		console.error(`[入群关键词] 读取本群状态失败(按无记录继续): tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
+	}
+	if (recordedStatus === GROUP_MEMBER_STATUS.WHITELISTED
+		|| recordedStatus === GROUP_MEMBER_STATUS.MUTED
+		|| recordedStatus === GROUP_MEMBER_STATUS.BANNED) {
+		console.log(`[入群关键词] 跳过:本群状态为「${recordedStatus}」,不重复处罚 tgid=${userId}, chatId=${chatId}`);
+		return false;
+	}
+	// f) 入群时间守卫:仅"最近入群且在窗口内"的用户参与判定;未知(0)或超窗口 → 不触发
+	let joinedAt = 0;
+	try {
+		joinedAt = await dbGetUserGroupJoinedAt(env, userId, chatId);
+	} catch (error) {
+		console.error(`[入群关键词] 读取入群时间失败(按未知处理): tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
+	}
+	const nowSec = Math.floor(Date.now() / 1000);
+	if (!(joinedAt > 0) || (nowSec - joinedAt) > JOIN_BAN_KEYWORD_MAX_JOIN_AGE_SECONDS) {
+		return false;
+	}
+
+	// ---- 处罚:1) 群内禁言 ----
+	try {
+		await muteChatMember(chatId, userId);
+	} catch (error) {
+		// 禁言预检发现目标已被封禁:不降级封禁状态,如实记录"封禁"并简短提示
+		if (error && error.code === 'TARGET_ALREADY_BANNED') {
+			try {
+				await dbSetUserGroupStatus(env, userId, chatId, GROUP_MEMBER_STATUS.BANNED);
+				await sendTelegramMessage(chatId, 'ℹ️ 该用户已被封禁，无需禁言', undefined, message.message_id);
+			} catch (innerError) {
+				console.error(`[入群关键词] 封禁状态写入/提示失败: tgid=${userId}, chatId=${chatId}, error=${innerError && innerError.message}`);
+			}
+			console.log(`[入群关键词] 目标已被封禁(未降级禁言): tgid=${userId}, chatId=${chatId}, speakCount=${speakCount}`);
+			return true;
+		}
+		// 用户不在群内(已退群/被踢):不写状态、静默
+		if (String(error && error.message).includes('PARTICIPANT_ID_INVALID')) {
+			console.log(`[入群关键词] 目标不在群内，静默跳过: tgid=${userId}, chatId=${chatId}, speakCount=${speakCount}`);
+			return true;
+		}
+		// 其它真正未预期的禁言失败:记 error 日志 + 简短提示(不做状态写入,避免与实际不一致);
+		// 返回 false 让主流程继续(处罚未生效,后续"联网黑名单自动查杀"等既有机制仍可兜底处置)。
+		console.error(`[入群关键词] 禁言失败: tgid=${userId}, chatId=${chatId}, speakCount=${speakCount}, error=${error && error.message}`);
+		try {
+			await sendTelegramMessage(chatId, '⚠️ 检测到疑似广告账号，但自动禁言失败，请管理员手动处理', undefined, message.message_id);
+		} catch (innerError) {
+			console.error(`[入群关键词] 失败提示发送失败: chatId=${chatId}, error=${innerError && innerError.message}`);
+		}
+		return false;
+	}
+
+	// ---- 处罚:2) 写本群状态"禁言" + 3) 回复被处罚的那条消息 ----
+	try {
+		await dbSetUserGroupStatus(env, userId, chatId, GROUP_MEMBER_STATUS.MUTED);
+		await sendTelegramMessage(chatId, buildJoinBanNoticeBody(from, userId, { joinedAt, speakCount, nowSec }), buildJoinBanNoticeKeyboard(chatId, userId), message.message_id);
+		console.log(`[入群关键词] 命中并已禁言: tgid=${userId}, chatId=${chatId}, speakCount=${speakCount}, joinedAt=${joinedAt}, 状态=MUTED`);
+	} catch (error) {
+		console.error(`[入群关键词] 禁言后处理失败(禁言已生效): tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
+	}
+	return true;
+}
+
+// 入群关键词处罚通知的管理员操作回调(jkb: 前缀):
+//   jkb:ok:<chatId>:<userId>   误封解封 → 解除本群封禁 + 恢复发言 + 状态写回"健康"
+//   jkb:ban:<chatId>:<userId>  永久封禁 → 删除违规消息 + 踢出本群 + 写入联网黑名单
+// 权限:仅"当前主群"的管理员可操作(checkIfUserIsAdminInChat 实时校验,空名单 fail-closed)。
+// 结果:编辑原通知消息,追加操作人与执行结果,并移除按钮(inline_keyboard 置空),防止重复点击。
+// 返回 true 表示已消费该回调(成功/失败/越权均算),调用方不再交给后续回调处理器。
+async function handleJoinKeywordCallbackQuery(callbackQuery, env) {
+	const data = callbackQuery?.data || '';
+	if (!data.startsWith(JOIN_BAN_BUTTON_PREFIX)) return false;
+
+	// callback_data 固定 4 段:jkb:<action>:<chatId>:<userId>(chatId 为负数,userId 为纯数字)
+	const parts = data.split(':');
+	const action = parts[1];
+	const chatIdRaw = parts[2];
+	const userIdRaw = parts[3];
+	const chatId = Number(chatIdRaw);
+	const userId = String(userIdRaw || '');
+
+	const message = callbackQuery?.message;
+	const noticeChatId = message?.chat?.id;
+
+	// 仅主群内生效:通知必然发在主群,且 chatId 必须与通知所在群一致(防跨群构造 callback_data)
+	if (!Number.isFinite(chatId) || !/^\d+$/.test(userId)
+		|| noticeChatId === undefined || noticeChatId === null
+		|| String(noticeChatId) !== String(chatId)
+		|| !isMainGroup(chatId)) {
+		try { await answerCallbackQuery(callbackQuery.id, '无效操作', true); } catch (_) { }
+		return true;
+	}
+	if (action !== 'ok' && action !== 'ban') {
+		try { await answerCallbackQuery(callbackQuery.id, '无效操作', true); } catch (_) { }
+		return true;
+	}
+
+	// 权限:仅当前主群管理员(实时查 getChatAdministrators,空名单 fail-closed)
+	const operatorId = callbackQuery?.from?.id;
+	let isAdmin = false;
+	try {
+		isAdmin = await checkIfUserIsAdminInChat(operatorId, chatId);
+	} catch (error) {
+		console.error(`[入群关键词回调] 管理员判定失败(按非管理员处理): tgid=${operatorId}, chatId=${chatId}, error=${error && error.message}`);
+	}
+	if (!isAdmin) {
+		try { await answerCallbackQuery(callbackQuery.id, '仅限本群管理员操作', true); } catch (_) { }
+		return true;
+	}
+
+	const messageId = message.message_id;
+	const removeButtons = { inline_keyboard: [] };
+	const operatorMention = formatUserMention(callbackQuery.from)
+		|| `<a href="tg://user?id=${escapeHtml(operatorId)}">${escapeHtml(operatorId)}</a>`;
+	// 通知消息以 reply 形式挂在违规消息上 → 从 reply_to_message 还原要删除的违规消息 ID
+	const violationMessageId = message?.reply_to_message?.message_id;
+	// 被处理人对象(供编辑后的正文自证"处理的是谁"):优先 reply 快照,缺失时才 getChat 反查。
+	// 每个回调仅解析一次,ok/ban 两个分支共用,分支内部不再重复请求。
+	const targetUser = await resolveJoinBanCallbackTarget(message, userId);
+	// 2026-12 新增:就地编辑后的通知同样保留「入群时间 + 触发消息」两行明细(便于管理员事后追溯判断是否误封)。
+	// 位置在 targetUser 解析之后(不打乱既有解析顺序),ok/ban 两分支共用这一次读取;
+	// noticeDetail 读不到(0/null)时由 buildJoinBanDetailLines 自行省略对应行,绝不阻断处置流程。
+	// 相对时长基准传 message.date(通知消息自身发送时刻)→ 编辑态与发送态括号内相对时长逐字一致;
+	// message.date 缺失/非法时 loadJoinBanNoticeDetail 内部回退当前时刻(不出现 NaN)。
+	const noticeDetail = await loadJoinBanNoticeDetail(env, userId, chatId, message?.date);
+
+	if (action === 'ok') {
+		// 误封解封:解除本群封禁(幂等)+ 恢复全部发言权限 + 状态写回"健康"(不改联网黑名单)
+		console.log(`[入群关键词回调] 误封解封开始: tgid=${userId}, chatId=${chatId}, operator=${operatorId}`);
+		try {
+			await unbanUserInChat(chatId, userId);
+			await restrictUserInChat(chatId, userId);
+			await dbSetUserGroupStatus(env, userId, chatId, GROUP_MEMBER_STATUS.HEALTHY);
+			// 编辑后的正文 = 原文案常量 + 被处理人行 + (若有明细)两行明细 + 本次处置结果
+			const editLines = [
+				JOIN_BAN_KEYWORD_NOTICE,
+				'',
+				buildJoinBanTargetLine(targetUser, userId, false),
+				...buildJoinBanDetailLines(noticeDetail.joinedAt, noticeDetail.speakCount, noticeDetail.nowSec),
+				'✅ <b>已执行 误封解封</b>',
+				`👮 操作人: ${operatorMention}`,
+				'📌 本群状态: 已恢复发言'
+			];
+			const editResult = await editMessageText(chatId, messageId, editLines.join('\n'), removeButtons);
+			// 仅当通知确实已就地编辑出处理结果(editResult.ok 为真)才安排删除;
+			// 编辑失败(null / ok:false)则保留通知,便于管理员查看处理前状态。
+			if (editResult?.ok) {
+				// 登记定时删除(与 /ban、/spam 通知同一套清扫链路,3~6 分钟内清除)
+				await scheduleExistingMessageAutoDelete(env, chatId, messageId);
+			}
+			console.log(`[入群关键词回调] 误封解封成功: tgid=${userId}, chatId=${chatId}, operator=${operatorId}`);
+			try { await answerCallbackQuery(callbackQuery.id, '已解除禁言'); } catch (_) { }
+		} catch (error) {
+			console.error(`[入群关键词回调] 误封解封失败: tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
+			try { await answerCallbackQuery(callbackQuery.id, `解封失败: ${String(error.message).slice(0, 80)}`, true); } catch (_) { }
+		}
+		return true;
+	}
+
+	// 永久封禁:删除违规消息 → 踢出本群 → 状态"封禁" → 写入联网黑名单
+	console.log(`[入群关键词回调] 永久封禁开始: tgid=${userId}, chatId=${chatId}, operator=${operatorId}`);
+	try {
+		let violationDeleted = false;
+		if (violationMessageId) {
+			violationDeleted = await deleteMessage(chatId, violationMessageId);
+		}
+		await banUserPermanently(chatId, userId);
+		await dbSetUserGroupStatus(env, userId, chatId, GROUP_MEMBER_STATUS.BANNED);
+		const result = await addToBlacklist(userId, env, 'ban', operatorId);
+		const blacklistLine = (result.success || result.alreadyExists)
+			? '已加入'
+			: `写入失败(${escapeHtml(String(result.message || '未知原因'))})`;
+		// 编辑后的正文 = 原文案常量 + 被处理人行(脱敏) + (若有明细)两行明细 + 本次处置结果
+		const editLines = [
+			JOIN_BAN_KEYWORD_NOTICE,
+			'',
+			buildJoinBanTargetLine(targetUser, userId, true),
+			...buildJoinBanDetailLines(noticeDetail.joinedAt, noticeDetail.speakCount, noticeDetail.nowSec),
+			'🔨 <b>已执行 永久封禁</b>',
+			`👮 操作人: ${operatorMention}`,
+			`📌 联网黑名单: ${blacklistLine}`,
+			`🗑 违规消息: ${violationDeleted ? '已删除' : '未删除(可能已被删除或缺少消息ID)'}`
+		];
+		const editResult = await editMessageText(chatId, messageId, editLines.join('\n'), removeButtons);
+		// 仅当通知确实已就地编辑出处理结果(editResult.ok 为真)才安排删除;
+		// 编辑失败(null / ok:false)则保留通知,便于管理员查看处理前状态。
+		if (editResult?.ok) {
+			// 登记定时删除(与 /ban、/spam 通知同一套清扫链路,3~6 分钟内清除)
+			await scheduleExistingMessageAutoDelete(env, chatId, messageId);
+		}
+		console.log(`[入群关键词回调] 永久封禁成功: tgid=${userId}, chatId=${chatId}, operator=${operatorId}, 黑名单=${result.success ? 'new' : (result.alreadyExists ? 'exists' : 'failed')}`);
+		try { await answerCallbackQuery(callbackQuery.id, '已永久封禁并加入联网黑名单'); } catch (_) { }
+	} catch (error) {
+		console.error(`[入群关键词回调] 永久封禁失败: tgid=${userId}, chatId=${chatId}, error=${error && error.message}`);
+		try { await answerCallbackQuery(callbackQuery.id, `封禁失败: ${String(error.message).slice(0, 80)}`, true); } catch (_) { }
+	}
+	return true;
+}
+
+async function handleMessage(message, env, ctx, activityInfo) {
 	if (await handleNewChatMemberBots(message, env)) {
 		return;
 	}
@@ -4133,6 +4713,21 @@ async function handleMessage(message, env, ctx) {
 	const userId = message.from.id;
 	const text = message.text;
 	const username = message.from.username || message.from.first_name || '用户';
+
+	// 新人入群关键词拦截(仅主群,2026-10 新增):命中即在群内禁言 + 私聊自助解封提示。
+	// 位置说明:
+	//   - 在 handleNewChatMemberBots 提前 return 之后(入群服务消息的 from 是"拉人者",不参与本判定);
+	//   - 在 !message.from 守卫之后(本逻辑需要发送者身份);
+	//   - 在联网查杀之前(命中者直接按"广告账号"处置,无需再走查杀;且禁言后状态为"禁言",查杀也会跳过);
+	//   - 命令消息(/check 等)不匹配关键词正则,不会被误判(且"发言次数"守卫只覆盖前 2 条)。
+	// activityInfo 为 recordUserActivity 的返回值(第 4 参):缺省时 speakCount 按 0 处理 → 本功能不触发(向后兼容)。
+	try {
+		if (await handleJoinBanKeyword(message, env, activityInfo)) {
+			return;
+		}
+	} catch (error) {
+		console.error('[入群关键词] 处理异常(已忽略):', error && error.message);
+	}
 
 	// 联网黑名单自动查杀(消息路径):真人发送的每条消息(任意聊天,含任一主群与其他群/私聊)
 	// 都过一遍查杀;是否真正触发由函数内部守卫决定(群聊类型 + 绑定 D1 + bot 是群管理员)。
@@ -5003,6 +5598,29 @@ async function scheduleNoticeAutoDelete(env, chatId, sentResult) {
 		}
 	} catch (error) {
 		console.error('[自动删除] 登记通知删除失败:', error.message);
+	}
+}
+
+// 登记一条"已存在"的群内通知消息的自动删除(就地编辑成功后调用)。
+// - 与 scheduleNoticeAutoDelete 语义并列、互不替代:后者面向"刚发出的新通知"(message_id 取自
+//   sendMessage 返回),本函数面向"已被原地编辑的旧通知"(如入群关键词处罚通知被管理员处置后);
+// - 为什么用 message_id 而不是 sentResult:editMessageText 是就地修改已有消息,不产生新的 message_id,
+//   编辑前后 message_id 不变;且其返回值不保证是含 message_id 的 Bot API 信封,故直接沿用调用方已有的 id;
+// - 仅群聊(chatId < 0)登记,私聊通知不登记;
+// - messageId 缺失 / 非正数 → 跳过;
+// - 永不抛错、绝不阻断回调主流程:任何异常仅记日志(dbAddPendingMessageDeletion 内部自带 hasDb 判断与 try/catch,
+//   无 D1 绑定时静默返回 false);连点导致的重复登记由清扫链路自然收敛(首删成功、后续行 deleteMessage 失败至上限丢弃)。
+async function scheduleExistingMessageAutoDelete(env, chatId, messageId) {
+	if (!(Number(chatId) < 0)) return;
+	const messageIdNum = Number(messageId);
+	if (!Number.isFinite(messageIdNum) || messageIdNum <= 0) return;
+	try {
+		const ok = await dbAddPendingMessageDeletion(env, chatId, messageIdNum, NOTICE_AUTO_DELETE_DELAY_MS);
+		if (ok) {
+			console.log(`[自动删除] 已登记已存在通知删除: chat=${chatId} msg=${messageIdNum}`);
+		}
+	} catch (error) {
+		console.error('[自动删除] 登记已存在通知删除失败:', error.message);
 	}
 }
 
